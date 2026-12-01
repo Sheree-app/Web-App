@@ -3,8 +3,8 @@ import type { UpkeepItem } from "./api";
 import { calendarItems, escapeText, foldLine, upkeepIcs } from "./ics";
 
 const base: UpkeepItem = {
-  category: "nails",
-  name: "Nails",
+  category: "manicures",
+  name: "Manicures",
   cycle_days: 21,
   last_done: "2026-10-28",
   last_source: "spend",
@@ -21,11 +21,11 @@ describe("upkeep .ics", () => {
     const items = [
       base,
       { ...base, category: "lashes", next_due: "2026-11-01", status: "overdue" as const },
-      { ...base, category: "brows", status: "booked" as const, booked_for: "2026-11-14" },
-      { ...base, category: "hair", next_due: null, days_left: null },
+      { ...base, category: "eyebrows", status: "booked" as const, booked_for: "2026-11-14" },
+      { ...base, category: "wig-installs", next_due: null, days_left: null },
       { ...base, category: "braids", next_due: today },
     ];
-    expect(calendarItems(items, today).map((i) => i.category)).toEqual(["nails", "braids"]);
+    expect(calendarItems(items, today).map((i) => i.category)).toEqual(["manicures", "braids"]);
   });
 
   it("writes all-day events with the app's two reminders", () => {
@@ -36,11 +36,11 @@ describe("upkeep .ics", () => {
     const lines = ics.split("\r\n");
     expect(lines[0]).toBe("BEGIN:VCALENDAR");
     expect(ics.endsWith("END:VCALENDAR\r\n")).toBe(true);
-    expect(lines).toContain("UID:upkeep-nails-20261118@sheree");
+    expect(lines).toContain("UID:upkeep-manicures-20261118@sheree");
     expect(lines).toContain("DTSTAMP:20261112T083000Z");
     expect(lines).toContain("DTSTART;VALUE=DATE:20261118");
     expect(lines).toContain("DTEND;VALUE=DATE:20261119");
-    expect(lines).toContain("SUMMARY:Time for fresh nails");
+    expect(lines).toContain("SUMMARY:Time to book manicures");
     expect(lines).toContain("TRIGGER:-P1DT14H");
     expect(lines).toContain("TRIGGER:PT10H");
     expect(lines).toContain("URL:https://sheree.test/upkeep");

@@ -16,16 +16,15 @@ import { Camera, Lock, Repeat, UserRound } from "lucide-react";
 
 /** Categories the beauty calendar can track (server: DEFAULT_CYCLE_DAYS). */
 const ROUTINE_SLUGS = [
-  "nails",
+  "wig-installs",
+  "barbering",
   "braids",
-  "hair",
+  "manicures",
+  "pedicures",
+  "facials",
   "lashes",
-  "brows",
-  "wigs",
+  "eyebrows",
   "locs",
-  "pedicure",
-  "skincare",
-  "barber",
 ] as const;
 export type RoutineSlug = (typeof ROUTINE_SLUGS)[number];
 
@@ -229,7 +228,7 @@ export function BudgetStep({
 
 const TILES = [
   { slug: "braids", label: "Knotless braids", when: "Oct" },
-  { slug: "nails", label: "Chrome nails", when: "Sep" },
+  { slug: "manicures", label: "Chrome nails", when: "Sep" },
   { slug: "lashes", label: "Wispy lashes", when: "Aug" },
 ];
 

@@ -3,8 +3,8 @@ import type { UpkeepItem } from "./api";
 import { cycleLabel, lastDoneLine, progress, rebookHref, statusLine } from "./format";
 
 const base: UpkeepItem = {
-  category: "nails",
-  name: "Nails",
+  category: "manicures",
+  name: "Manicures",
   cycle_days: 21,
   last_done: "2026-10-28",
   last_source: "spend",

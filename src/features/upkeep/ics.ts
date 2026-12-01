@@ -78,7 +78,7 @@ export function upkeepIcs(items: UpkeepItem[], opts: { today: string; origin?: s
       `DTSTAMP:${dtstamp}`,
       `DTSTART;VALUE=DATE:${compact(due)}`,
       `DTEND;VALUE=DATE:${compact(nextDay(due))}`,
-      `SUMMARY:${escapeText(`Time for fresh ${name}`)}`,
+      `SUMMARY:${escapeText(`Time to book ${name}`)}`,
       `DESCRIPTION:${escapeText(description)}`,
       ...(url ? [`URL:${url}`] : []),
       "TRANSP:TRANSPARENT",
@@ -91,7 +91,7 @@ export function upkeepIcs(items: UpkeepItem[], opts: { today: string; origin?: s
       // On the day at 10:00.
       "BEGIN:VALARM",
       "ACTION:DISPLAY",
-      `DESCRIPTION:${escapeText(`Time for fresh ${name}`)}`,
+      `DESCRIPTION:${escapeText(`Time to book ${name}`)}`,
       "TRIGGER:PT10H",
       "END:VALARM",
       "END:VEVENT",
