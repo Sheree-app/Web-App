@@ -1,12 +1,13 @@
 "use client";
 
-import { supabase } from "@/lib/supabase/client";
 import { updateAccountProfile } from "@/features/account/api";
+import { useAccountDetails } from "@/features/account/queries";
+import { userMessage } from "@/lib/errors";
 import { useAuth } from "@/providers/auth-provider";
 import { useToast } from "@/providers/toast-provider";
 import { ArrowLeft } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 /**
  * Personal details, matching the original screen: username and phone are
@@ -18,22 +19,13 @@ export default function PersonalDetailsPage() {
   const { user, refreshProfile } = useAuth();
   const { error: showError } = useToast();
 
-  const [name, setName] = useState("");
-  const [phone, setPhone] = useState("");
+  // Cached `/v1/me` fills the fields until she types (null = untouched).
+  const { data: account } = useAccountDetails();
+  const [editedName, setName] = useState<string | null>(null);
+  const [editedPhone, setPhone] = useState<string | null>(null);
+  const name = editedName ?? account?.username ?? "";
+  const phone = editedPhone ?? account?.phone ?? "";
   const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    if (!user) return;
-    void supabase
-      .from("users")
-      .select("username,phone")
-      .eq("id", user.id)
-      .single()
-      .then(({ data }) => {
-        setName(data?.username ?? "");
-        setPhone(data?.phone ?? "");
-      });
-  }, [user]);
 
   const save = async () => {
     if (!user) return;
@@ -43,16 +35,12 @@ export default function PersonalDetailsPage() {
     }
     setSaving(true);
     try {
-      await updateAccountProfile(user.id, "customer", {
-        username: name,
-        phone,
-        businessName: "",
-        location: "",
-      });
+      // Only the user fields: the business name and location are edited elsewhere.
+      await updateAccountProfile(user.id, "customer", { username: name, phone });
       await refreshProfile();
       router.back();
     } catch (cause) {
-      showError("Details not saved", cause instanceof Error ? cause.message : "Try again.");
+      showError("Details not saved", userMessage(cause, "Try again."));
     } finally {
       setSaving(false);
     }

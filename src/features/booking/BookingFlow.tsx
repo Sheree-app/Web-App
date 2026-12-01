@@ -10,6 +10,7 @@ import {
   fetchAvailability,
   fetchBookingFulfilment,
   fetchBookingSlots,
+  fetchBookingStatus,
   fetchConversationPriceCard,
   fetchCustomBookingSlots,
   initializeDeposit,
@@ -22,11 +23,15 @@ import {
   type DayState,
 } from "@/features/booking/api";
 import { BookingConfirmation } from "@/features/messaging/BookingConfirmation";
+import { useConvex } from "convex/react";
+import { api as convexApi } from "../../../convex/_generated/api";
+import type { Id } from "../../../convex/_generated/dataModel";
+import { AppError, userMessage } from "@/lib/errors";
 import { useMessaging } from "@/providers/messaging-provider";
 import { formatTime12 } from "@/features/booking/time-format";
-import { resolveProfileId } from "@/features/profile/api";
-import { fetchProfessionalName, fetchProfessionalServices } from "@/features/services/api";
+import { fetchProfessionalName } from "@/features/services/api";
 import { duration, type Service } from "@/features/services/data";
+import { useBookingCatalogue } from "./queries";
 import { cn } from "@/lib/utils";
 import { useToast } from "@/providers/toast-provider";
 import {
@@ -78,6 +83,8 @@ const DAY_DOT: Record<DayState, string> = {
   closed: "bg-line",
 };
 
+const NO_SERVICES: Service[] = [];
+
 const EMPTY_FULFILMENT: BookingFulfilment = {
   offersMobile: false,
   travelFee: 0,
@@ -100,25 +107,35 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
   const searchParams = useSearchParams();
   const { toast } = useToast();
   const { status: messagingStatus } = useMessaging();
+  // Undefined when messaging isn't configured (no Convex provider).
+  const convex = useConvex() as ReturnType<typeof useConvex> | undefined;
   const serviceId = searchParams.get("service") ?? "";
   /** Set when the customer arrived from a conversation price card. */
   const priceCardId = searchParams.get("priceCard") ?? "";
   const isCustomBooking = Boolean(priceCardId);
 
   const [step, setStep] = useState<Step>("date");
-  const [services, setServices] = useState<Service[]>([]);
+  /**
+   * A catalogue booking's services, name and fulfilment, from the short-lived
+   * `booking-flow:` cache (a quick revisit paints at once). The route segment
+   * can be a handle (`/booking/janedoe`) or a profile id; every booking RPC
+   * takes the profile uuid, so the catalogue resolves it up front.
+   */
+  const catalogue = useBookingCatalogue(priceCardId ? null : professionalId);
+  // A price card is read fresh every time: its status decides if it can be booked.
   const [customCard, setCustomCard] = useState<CustomPriceCard | null>(null);
   const [customError, setCustomError] = useState("");
-  const [professionalName, setProfessionalName] = useState("");
-  const [fulfilment, setFulfilment] = useState<BookingFulfilment>(EMPTY_FULFILMENT);
-  const [ready, setReady] = useState(false);
-  const [loadError, setLoadError] = useState(false);
+  const [customName, setCustomName] = useState("");
+  const [customFulfilment, setCustomFulfilment] = useState<BookingFulfilment>(EMPTY_FULFILMENT);
+  const [customReady, setCustomReady] = useState(false);
+  const [customLoadError, setCustomLoadError] = useState(false);
   const [completedCustomBookingId, setCompletedCustomBookingId] = useState("");
-  /**
-   * The route segment can be a handle (`/booking/janedoe`) or a profile id.
-   * Every booking RPC takes the profile uuid, so resolve it once up front.
-   */
-  const [resolvedProfileId, setResolvedProfileId] = useState("");
+  const services = catalogue.data?.services ?? NO_SERVICES;
+  const professionalName = isCustomBooking ? customName : (catalogue.data?.name ?? "");
+  const fulfilment = isCustomBooking ? customFulfilment : (catalogue.data?.fulfilment ?? EMPTY_FULFILMENT);
+  const ready = isCustomBooking ? customReady : Boolean(catalogue.data || catalogue.error);
+  const loadError = isCustomBooking ? customLoadError : Boolean(catalogue.error && !catalogue.data);
+  const resolvedProfileId = catalogue.data?.profileId ?? "";
   const bookingProfileId = customCard?.professionalProfileId ?? resolvedProfileId;
 
   const [days, setDays] = useState<AvailabilityDay[]>([]);
@@ -165,67 +182,64 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
     [customService, serviceId, services],
   );
 
-  // One load for everything the checkout needs to describe itself.
+  // Only a price-card booking depends on messaging, so a catalogue booking
+  // never reloads when the messaging connection changes.
+  const cardGate = !priceCardId
+    ? "none"
+    : messagingStatus === "loading"
+      ? "wait"
+      : messagingStatus === "ready"
+        ? "ready"
+        : "unavailable";
+  // A price card's load: everything the checkout needs to describe it.
   useEffect(() => {
+    if (!priceCardId) return;
     let active = true;
     const load = async () => {
-      if (priceCardId) {
-        const card = await fetchConversationPriceCard(priceCardId);
-        if (!card) {
-          throw new Error("This price card is no longer available.");
-        }
-        if (card.status === "cancelled") {
-          throw new Error("This price card was withdrawn by your professional.");
-        }
-        if (card.status === "booked" || card.bookingId) {
-          throw new Error("This price card has already been booked.");
-        }
-        if (card.expiresAt && new Date(card.expiresAt).getTime() <= Date.now()) {
-          throw new Error("This price card has expired. Ask your professional for a fresh offer.");
-        }
-
-        const [nextName, nextFulfilment] = await Promise.all([
-          fetchProfessionalName(card.professionalProfileId).catch(() => ""),
-          fetchBookingFulfilment(card.professionalProfileId).catch(() => null),
-        ]);
-        if (!active) return;
-        setCustomCard(card);
-        setProfessionalName(nextName);
-        if (nextFulfilment) setFulfilment(nextFulfilment);
-        setServices([]);
-        setReady(true);
-        return;
+      // Price cards live in Convex: wait for messaging to sign in first.
+      if (cardGate === "wait") return;
+      if (cardGate !== "ready" || !convex) {
+        throw new AppError("Messaging isn’t available right now, so this price card can’t be opened. Try again shortly.");
+      }
+      // The booking link names the professional by account id (the chat peer).
+      const card = await fetchConversationPriceCard(priceCardId, professionalId, (id) =>
+        convex.query(convexApi.priceCards.get, { priceCardId: id as Id<"priceCards"> }),
+      );
+      if (!card) {
+        throw new AppError("This price card is no longer available.");
+      }
+      if (card.status === "cancelled") {
+        throw new AppError("This price card was withdrawn by your professional.");
+      }
+      if (card.status === "booked" || card.bookingId) {
+        throw new AppError("This price card has already been booked.");
+      }
+      if (card.expiresAt && new Date(card.expiresAt).getTime() <= Date.now()) {
+        throw new AppError("This price card has expired. Ask your professional for a fresh offer.");
       }
 
-      const profileId = await resolveProfileId(professionalId);
-      const [nextServices, nextName, nextFulfilment] = await Promise.all([
-        fetchProfessionalServices(profileId),
-        fetchProfessionalName(profileId).catch(() => ""),
-        fetchBookingFulfilment(profileId).catch(() => null),
+      const [nextName, nextFulfilment] = await Promise.all([
+        fetchProfessionalName(card.professionalProfileId).catch(() => ""),
+        fetchBookingFulfilment(card.professionalProfileId).catch(() => null),
       ]);
       if (!active) return;
-      setResolvedProfileId(profileId);
-      setServices(nextServices);
-      setProfessionalName(nextName);
-      if (nextFulfilment) setFulfilment(nextFulfilment);
-      setReady(true);
+      setCustomCard(card);
+      setCustomName(nextName);
+      if (nextFulfilment) setCustomFulfilment(nextFulfilment);
+      setCustomReady(true);
     };
 
     load().catch((cause) => {
       if (!active) return;
-      if (priceCardId) {
-        setCustomError(
-          cause instanceof Error ? cause.message : "This price card could not be opened.",
-        );
-      }
-      setLoadError(true);
-      setReady(true);
+      setCustomError(userMessage(cause, "This price card could not be opened.", "booking.priceCard"));
+      setCustomLoadError(true);
+      setCustomReady(true);
     });
 
     return () => {
       active = false;
     };
-  }, [priceCardId, professionalId]);
+  }, [cardGate, convex, priceCardId, professionalId]);
 
   // A catalogue booking always starts from a chosen service. A price-card
   // booking already has one, so it never redirects to the service menu.
@@ -353,7 +367,9 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
         id = booking.id;
         setBookingId(id);
         setBookingReference(booking.reference);
-        setBookingStatus(booking.status);
+        // A deposit-free booking is already requested/confirmed; one awaiting
+        // payment shows its post-payment state once paid.
+        setBookingStatus(booking.status === "confirmed" ? "confirmed" : "requested");
         if (customCard) setCompletedCustomBookingId(id);
       }
 
@@ -364,6 +380,9 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
 
       const session = await initializeDeposit(id);
       if (session.paid) {
+        // Nothing was due: the server promoted the booking straight away.
+        const status = await fetchBookingStatus(id).catch(() => null);
+        if (status === "confirmed" || status === "requested") setBookingStatus(status);
         setStep("confirmed");
         return;
       }
@@ -384,7 +403,7 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
       } else {
         toast("Payment could not start", {
           tone: "error",
-          detail: cause instanceof Error ? cause.message : "Please try again.",
+          detail: userMessage(cause, "Please try again.", "booking.checkout"),
         });
       }
     } finally {

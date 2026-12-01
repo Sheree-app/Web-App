@@ -1,10 +1,21 @@
 "use client";
 
+import { schedulePayload } from "@/features/calendar/api";
+import { CircleCheck } from "lucide-react";
+import {
+  BudgetStep,
+  LooksStep,
+  RoutineStep,
+  saveCustomerSetup,
+  setupSummary,
+  type Routine,
+} from "@/features/onboarding/CustomerSetupSteps";
 import { Button, Checkbox, FormError, Input, Spinner, Textarea } from "@/components/ui";
 import { categoryImage } from "@/features/explore/category-images";
 import { fetchExploreCategories } from "@/features/explore/api";
 import type { Category } from "@/features/explore/data";
-import { db } from "@/lib/supabase/untyped";
+import { api } from "@/lib/api";
+import { userMessage } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/providers/auth-provider";
 import { useToast } from "@/providers/toast-provider";
@@ -13,7 +24,18 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 type Role = "customer" | "professional";
-type Step = "role" | "category" | "identity" | "story" | "service" | "hours" | "socials" | "done";
+type Step =
+  | "role"
+  | "category"
+  | "routine"
+  | "budget"
+  | "looks"
+  | "identity"
+  | "story"
+  | "service"
+  | "hours"
+  | "socials"
+  | "done";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
 const DAY_NUMBERS: Record<(typeof DAYS)[number], number> = {
@@ -30,6 +52,9 @@ const DAY_NUMBERS: Record<(typeof DAYS)[number], number> = {
 const TITLES: Record<Step, string> = {
   role: "How would you like to use Sheree?",
   category: "What do you create?",
+  routine: "What do you keep up with?",
+  budget: "What’s your monthly beauty budget?",
+  looks: "Start your look diary",
   identity: "Name your corner of Sheree",
   story: "Let clients get to know you",
   service: "How do you work?",
@@ -41,6 +66,9 @@ const TITLES: Record<Step, string> = {
 const SUBTITLES: Record<Step, string> = {
   role: "Choose the experience that fits what you’re here to do.",
   category: "Choose every category that reflects your work.",
+  routine: "Pick what you get done regularly and we’ll remind you before it’s due.",
+  budget: "We’ll keep track as you go, so the end of the month is never a surprise.",
+  looks: "A private diary of every look you love. Only you can see it.",
   identity: "This is the first impression clients will see.",
   story: "The details that turn a profile into a place clients trust.",
   service: "Set clear expectations before a client books.",
@@ -59,7 +87,8 @@ const PROFESSIONAL_STEPS: Step[] = [
   "done",
 ];
 
-const CUSTOMER_STEPS: Step[] = ["category", "done"];
+/** Customers pick what they love, then three skippable steps that set up the Me page. */
+const CUSTOMER_STEPS: Step[] = ["category", "routine", "budget", "looks", "done"];
 
 /**
  * Onboarding, rebuilt from the app's wizard: the same role cards, the same step
@@ -87,6 +116,12 @@ export default function OnboardingPage() {
   const [closesAt, setClosesAt] = useState("18:00");
   const [instagram, setInstagram] = useState("");
   const [tiktok, setTikTok] = useState("");
+
+  const [routine, setRoutine] = useState<Routine>({});
+  const [budget, setBudget] = useState<number | null>(null);
+  const [budgetText, setBudgetText] = useState("");
+  const [firstLook, setFirstLook] = useState(false);
+  const [customerSummary, setCustomerSummary] = useState<string[]>([]);
 
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -132,7 +167,17 @@ export default function OnboardingPage() {
         );
         return;
       }
-      advance(role === "professional" ? "identity" : "done");
+      advance(role === "professional" ? "identity" : "routine");
+      return;
+    }
+
+    if (step === "routine") {
+      advance("budget");
+      return;
+    }
+
+    if (step === "budget") {
+      advance("looks");
       return;
     }
 
@@ -160,6 +205,11 @@ export default function OnboardingPage() {
         setError("Pick at least one day you usually work.");
         return;
       }
+      // "HH:MM" compares correctly as text.
+      if (!(closesAt > opensAt)) {
+        setError("Your closing time needs to be after your opening time.");
+        return;
+      }
       advance("socials");
       return;
     }
@@ -177,38 +227,81 @@ export default function OnboardingPage() {
     setStep(previous === "category" && role === "customer" ? "role" : previous);
   };
 
-  const finish = async () => {
+  const finish = async (wantsFirstLook = false) => {
     if (!role) return;
 
     setSaving(true);
     setError("");
 
-    const depositValue = noDeposit ? 0 : Number(deposit);
+    const trimmedPhone = phone.trim();
+    if (trimmedPhone && !/^[\d\s+()-]{6,20}$/.test(trimmedPhone)) {
+      setSaving(false);
+      setError("Enter a valid phone number, or leave it empty.");
+      return;
+    }
 
-    const { error: rpcError } =
-      role === "customer"
-        ? await db.rpc("complete_customer_onboarding", { interest_slugs: selected })
-        : await db.rpc("complete_professional_onboarding", {
+    try {
+      if (role === "customer") {
+        // The API takes interests by id; the wizard tracks slugs.
+        const interestIds = categories
+          .filter((category) => selected.includes(category.slug))
+          .map((category) => category.id);
+        await api.put("/v1/me/interests", { body: { interest_ids: interestIds } });
+        await api.post<void>("/v1/onboarding/customer", {
+          body: trimmedPhone ? { phone: trimmedPhone } : {},
+        });
+        // Best effort: the Me page cards let them finish any part later.
+        const saved = await saveCustomerSetup({ routine, budget });
+        setCustomerSummary(setupSummary(saved, wantsFirstLook));
+      } else {
+        // TODO(api): the deposit step has no effect any more; the server always
+        // applies the platform deposit and `deposit` is not accepted.
+        await api.post<void>("/v1/onboarding/professional", {
+          body: {
             category_slug: selected[0],
-            business_name_value: business.trim(),
-            display_name_value: display.trim() || business.trim(),
-            bio_value: bio.trim(),
-            years_experience_value: null,
-            business_address_value: "",
-            travel_radius_value: null,
-            offers_mobile_value: false,
-            deposit_value: depositValue,
-            cancellation_policy_value: "",
-            open_day_numbers: openDays.map((day) => DAY_NUMBERS[day as (typeof DAYS)[number]]),
-            instagram_url_value: instagram.trim()
+            business_name: business.trim(),
+            display_name: display.trim() || business.trim(),
+            bio: bio.trim() || null,
+            business_address: null,
+            offers_mobile: false,
+            open_days: openDays.map((day) => DAY_NUMBERS[day as (typeof DAYS)[number]]),
+            // TODO(api): the web wizard doesn't ask for a country yet; Sheree
+            // only operates in Ghana, which the old RPC also defaulted to.
+            country_code: "GH",
+            instagram_url: instagram.trim()
               ? `https://instagram.com/${instagram.trim().replace(/^@/, "")}`
               : null,
-          });
-
-    if (rpcError) {
+            tiktok_url: tiktok.trim()
+              ? `https://www.tiktok.com/@${tiktok.trim().replace(/^@/, "")}`
+              : null,
+            phone: trimmedPhone || null,
+            location: null,
+            // The bookable week from the hours step. The web wizard doesn't ask
+            // about breaks, buffers or approval, so the app's defaults apply.
+            schedule: schedulePayload({
+              preferences: {
+                maxAppointmentsPerDay: 6,
+                bufferMinutes: 15,
+                defaultDurationMinutes: 60,
+                approvalMode: "automatic",
+              },
+              hours: DAYS.map((day) => ({
+                dayOfWeek: DAY_NUMBERS[day],
+                opensAt,
+                closesAt,
+                isClosed: !openDays.includes(day),
+              })),
+              breaks: [],
+              blocks: [],
+            }),
+          },
+        });
+      }
+    } catch (cause) {
+      const message = userMessage(cause, "Your setup couldn’t be saved. Please try again.");
       setSaving(false);
-      setError(rpcError.message);
-      showError("Setup could not be saved", rpcError.message);
+      setError(message);
+      showError("Setup could not be saved", message);
       return;
     }
 
@@ -253,16 +346,32 @@ export default function OnboardingPage() {
               you’re ready.
             </p>
           ) : (
-            <p className="max-w-sm text-body text-muted">
-              Your lookbook is built. Fresh work from professionals you’ll love is waiting.
-            </p>
+            <>
+              <p className="max-w-sm text-body text-muted">
+                {customerSummary.length > 0
+                  ? "Here’s what’s waiting for you on your Me page:"
+                  : "Your lookbook is built. Fresh work from professionals you’ll love is waiting."}
+              </p>
+              {customerSummary.length > 0 ? (
+                <ul className="flex flex-col gap-2 text-left">
+                  {customerSummary.map((line) => (
+                    <li key={line} className="flex items-center gap-2 text-body text-ink">
+                      <CircleCheck aria-hidden className="size-[18px] shrink-0 text-primary" />
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </>
           )}
           <Button
             size="lg"
             className="mt-2 min-w-48"
-            onClick={() => router.replace(role === "professional" ? "/studio" : "/home")}
+            onClick={() =>
+              router.replace(role === "professional" ? "/studio" : firstLook ? "/looks/new" : "/home")
+            }
           >
-            {role === "professional" ? "Open my studio" : "Start browsing"}
+            {role === "professional" ? "Open my studio" : firstLook ? "Add my first look" : "Start browsing"}
           </Button>
         </div>
       ) : (
@@ -347,6 +456,17 @@ export default function OnboardingPage() {
                 </div>
               )
             ) : null}
+
+            {step === "routine" ? <RoutineStep value={routine} onChange={setRoutine} /> : null}
+            {step === "budget" ? (
+              <BudgetStep
+                value={budget}
+                custom={budgetText}
+                onChange={setBudget}
+                onCustomChange={setBudgetText}
+              />
+            ) : null}
+            {step === "looks" ? <LooksStep /> : null}
 
             {step === "identity" ? (
               <>
@@ -476,9 +596,57 @@ export default function OnboardingPage() {
 
           <div className="sticky bottom-0 mt-6 flex flex-col gap-3 border-t border-line/60 bg-background/95 py-4 pb-[calc(16px+env(safe-area-inset-bottom))] backdrop-blur-md">
             {error ? <FormError message={error} /> : null}
-            <Button size="lg" loading={saving} onClick={next}>
-              {step === "socials" ? "Finish setup" : "Continue"}
-            </Button>
+            {step === "looks" ? (
+              <>
+                <Button
+                  size="lg"
+                  loading={saving && firstLook}
+                  disabled={saving}
+                  onClick={() => {
+                    setFirstLook(true);
+                    void finish(true);
+                  }}
+                >
+                  Add my first look
+                </Button>
+                <Button
+                  size="lg"
+                  variant="ghost"
+                  loading={saving && !firstLook}
+                  disabled={saving}
+                  onClick={() => {
+                    setFirstLook(false);
+                    void finish(false);
+                  }}
+                >
+                  Maybe later
+                </Button>
+              </>
+            ) : (
+              <Button size="lg" loading={saving} onClick={next}>
+                {step === "socials" ? "Finish setup" : "Continue"}
+              </Button>
+            )}
+            {step === "routine" || step === "budget" ? (
+              <Button
+                size="lg"
+                variant="ghost"
+                disabled={saving}
+                onClick={() => {
+                  setError("");
+                  if (step === "routine") {
+                    setRoutine({});
+                    setStep("budget");
+                  } else {
+                    setBudget(null);
+                    setBudgetText("");
+                    setStep("looks");
+                  }
+                }}
+              >
+                Skip
+              </Button>
+            ) : null}
           </div>
         </>
       )}
