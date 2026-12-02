@@ -2,6 +2,7 @@ import "server-only";
 
 import { isApiConfigured } from "@/lib/api";
 import { cookies } from "next/headers";
+import { unstable_cache } from "next/cache";
 import { FEED_SEED_COOKIE, fetchFeedPage, type FeedPage } from "./rows";
 
 /** First page size. Fills a five-column desktop in one request. */
@@ -27,7 +28,16 @@ export async function fetchInitialFeed(): Promise<FeedPage | null> {
     // No cookie means the proxy didn't run; let the browser pick the seed.
     if (!baseSeed) return null;
 
-    return await fetchFeedPage({ seed: baseSeed, cursor: null, pageSize: FEED_PAGE_SIZE, auth: "none" });
+    // Route transitions can re-render this server component even when the
+    // browser already has the feed cached. Reuse the guest first page for the
+    // same stable browser seed for a short window instead of hitting the API
+    // on every transition.
+    const load = unstable_cache(
+      () => fetchFeedPage({ seed: baseSeed, cursor: null, pageSize: FEED_PAGE_SIZE, auth: "none" }),
+      ["feed:first", baseSeed],
+      { revalidate: 30 },
+    );
+    return await load();
   } catch {
     return null;
   }

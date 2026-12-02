@@ -3,7 +3,7 @@
 import { FeedSkeleton, LoadingRegion, Spinner } from "@/components/ui";
 import { AppPromoTile } from "@/features/app-promo/AppPromo";
 import { FeedCard } from "@/features/feed/FeedCard";
-import { fetchFeed } from "@/features/feed/api";
+import { FEED_KEY, fetchFeed } from "@/features/feed/api";
 import {
   FEED_PAGE_SIZE,
   seedFeedFirstPage,
@@ -12,9 +12,11 @@ import {
 } from "@/features/feed/queries";
 import { useUnreadNotificationCount } from "@/features/notifications/queries";
 import { MessageLink } from "@/features/messaging/MessageLink";
-import type { FeedCursor, FeedPage } from "@/features/feed/rows";
+import type { FeedPage } from "@/features/feed/rows";
 import type { FeedPost } from "@/features/feed/types";
 import { useAuth } from "@/providers/auth-provider";
+import { setQueryData } from "@/lib/use-query";
+import { STALE } from "@/lib/query-cache";
 import { Bell, CloudOff, Images } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -73,24 +75,18 @@ export function DiscoverFeed({
   const firstPage = feed.data ?? initialPage;
   const unread = useUnreadNotificationCount(appMode).data ?? 0;
 
-  // Later pages stay here. They belong to the first page they followed, and
-  // are dropped when a refresh brings different posts (not just new likes).
-  const base = firstPage?.items.map((post) => post.id).join(",") ?? "";
-  const [more, setMore] = useState<{
-    base: string;
-    items: FeedPost[];
-    nextCursor: FeedCursor | null;
-    failed: boolean;
-  } | null>(null);
-  const extra = more?.base === base ? more : null;
-  const posts = firstPage ? (extra ? [...firstPage.items, ...extra.items] : firstPage.items) : NO_POSTS;
-  const nextCursor = extra ? extra.nextCursor : (firstPage?.nextCursor ?? null);
+  // The full loaded page lives in the query cache, not only in component
+  // state. That means navigating away and back keeps the posts already loaded
+  // by scrolling, including the cursor needed to continue from there.
+  const posts = firstPage?.items ?? NO_POSTS;
+  const nextCursor = firstPage?.nextCursor ?? null;
   const loading = !firstPage && feed.isLoading;
+  const [loadMoreError, setLoadMoreError] = useState(false);
   const error =
-    (feed.error && !firstPage) || extra?.failed
+    (feed.error && !firstPage) || loadMoreError
       ? "We couldn’t load fresh work. Check your connection and try again."
       : null;
-  const hasMore = firstPage ? Boolean(nextCursor) && !extra?.failed : true;
+  const hasMore = firstPage ? Boolean(nextCursor) && !loadMoreError : true;
   const [loadingMore, setLoadingMore] = useState(false);
 
   const inFlight = useRef(false);
@@ -101,7 +97,7 @@ export function DiscoverFeed({
   const load = useCallback(
     async (reset = false) => {
       if (reset) {
-        setMore(null);
+        setLoadMoreError(false);
         await refetchFeed();
         return;
       }
@@ -111,25 +107,25 @@ export function DiscoverFeed({
 
       try {
         const page = await fetchFeed(nextCursor, PAGE_SIZE);
-        setMore((current) => ({
-          base,
-          items: [...(current?.base === base ? current.items : []), ...page.items],
-          nextCursor: page.nextCursor,
-          failed: false,
-        }));
+        // Keep the first page and every page loaded after it together. The
+        // query store persists this value between route changes and reloads.
+        const current = feed.data ?? firstPage;
+        if (current) {
+          setQueryData(
+            FEED_KEY,
+            { items: [...current.items, ...page.items], nextCursor: page.nextCursor },
+            STALE.short,
+          );
+        }
+        setLoadMoreError(false);
       } catch {
-        setMore((current) => ({
-          base,
-          items: current?.base === base ? current.items : [],
-          nextCursor,
-          failed: true,
-        }));
+        setLoadMoreError(true);
       } finally {
         inFlight.current = false;
         setLoadingMore(false);
       }
     },
-    [base, nextCursor, refetchFeed],
+    [feed.data, firstPage, nextCursor, refetchFeed],
   );
 
   useEffect(() => {
