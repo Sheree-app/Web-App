@@ -57,7 +57,7 @@ type Row = {
  * (`/menu`). Professionals keep the business profile.
  */
 export default function ProfilePage() {
-  const { role, loading } = useAuth();
+  const { appMode, loading } = useAuth();
   if (loading) {
     return (
       <div className="flex min-h-[60dvh] items-center justify-center">
@@ -65,7 +65,11 @@ export default function ProfilePage() {
       </div>
     );
   }
-  return role === "professional" ? <ProfessionalProfile /> : <CustomerMe />;
+  // `role` describes what the account can do; `appMode` describes the
+  // experience the person is currently using. A professional can browse as a
+  // customer, so the profile tab must follow the active mode just like the
+  // bottom navigation does.
+  return appMode === "professional" ? <ProfessionalProfile /> : <CustomerMe />;
 }
 
 function CustomerMe() {
