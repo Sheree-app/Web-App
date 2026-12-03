@@ -30,18 +30,27 @@ beforeAll(() => {
   // `getOrCreateDirect` schedules `syncProfiles`, which reaches Postgres from an
   // action. The tests stand in for that boundary: an empty result set means "no
   // profile data to reconcile", and nothing here ever touches the network.
-  process.env.SUPABASE_URL = "https://supabase.test";
-  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-service-role-key";
+  process.env.SHEREE_API_URL = "https://api.sheree.test";
+  process.env.SHEREE_INTERNAL_SECRET = "test-internal-secret";
   vi.stubGlobal(
     "fetch",
-    async () => new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }),
+    async (input: RequestInfo | URL) =>
+      // The peer-is-a-professional check is the only lookup that must succeed.
+      new Response(
+        String(input).includes("/v1/internal/convex/professionals/")
+          ? '{"is_professional":true}'
+          : String(input).includes("/profile-snapshots")
+            ? '{"items":[]}'
+            : "{}",
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
   );
 });
 
 afterAll(() => {
   vi.unstubAllGlobals();
-  delete process.env.SUPABASE_URL;
-  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SHEREE_API_URL;
+  delete process.env.SHEREE_INTERNAL_SECRET;
 });
 
 type Test = ReturnType<typeof convexTest>;
@@ -89,7 +98,7 @@ async function seedFixture(t: Test): Promise<{ amaId: Id<"users">; bellaId: Id<"
 async function contact(t: Test, fromExternalId: string, toExternalId: string) {
   return await t
     .withIdentity(identity(fromExternalId))
-    .mutation(api.conversations.getOrCreateDirect, {
+    .action(api.conversations.getOrCreateDirect, {
       peerExternalId: toExternalId,
       originKind: "profile",
     });
@@ -408,3 +417,4 @@ describe("typing", () => {
     expect(await t.query(api.presence.peerTyping, { conversationId })).toBeNull();
   });
 });
+

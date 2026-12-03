@@ -56,6 +56,8 @@ type AuthValue = ProfileState & {
   switchMode: (mode: AppMode) => Promise<void>;
   /** Signs out on this device at once; the server login is ended in the background. */
   signOut: () => Promise<void>;
+  accountNotice: 'blocked' | 'suspended' | null;
+  dismissAccountNotice: () => void;
 };
 
 const emptyProfile: ProfileState = {
@@ -180,6 +182,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [profile, setProfile] = useState<ProfileState>(emptyProfile);
   const [loading, setLoading] = useState(true);
+  const [accountNotice, setAccountNotice] = useState<'blocked' | 'suspended' | null>(null);
   // Only the latest load may write state: a slow earlier call must not put a
   // signed-out (or previous) user's profile back.
   const loadSeq = useRef(0);
@@ -306,6 +309,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
     const unsubscribe = api.session.subscribe((user, reason) => {
       if (!active) return;
       if (!user) {
+        if (reason === 'account_blocked') setAccountNotice('blocked');
+        if (reason === 'account_suspended') setAccountNotice('suspended');
         clear();
         setLoading(false);
         return;
@@ -370,9 +375,11 @@ export function AuthProvider({ children }: PropsWithChildren) {
       startSession,
       switchMode,
       signOut,
+      accountNotice,
+      dismissAccountNotice: () => setAccountNotice(null),
       ...profile,
     };
-  }, [loading, profile, refreshProfile, session, signOut, startSession, switchMode]);
+  }, [accountNotice, loading, profile, refreshProfile, session, signOut, startSession, switchMode]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

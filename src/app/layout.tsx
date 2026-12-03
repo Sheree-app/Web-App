@@ -5,6 +5,7 @@ import { AuthProvider } from "@/providers/auth-provider";
 import { ThemeProvider } from "@/providers/theme-provider";
 import { ToastProvider } from "@/providers/toast-provider";
 import { WelcomeModal } from "@/components/shell/welcome-modal";
+import { AccountStatusModal } from "@/components/shell/account-status-modal";
 import { ReviewPromptGate } from "@/features/reviews/ReviewPromptGate";
 import type { Metadata, Viewport } from "next";
 import { Plus_Jakarta_Sans, Sacramento } from "next/font/google";
@@ -89,6 +90,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
               <MessagingProvider>
               <PricingProvider initialConfig={config}>
               <WelcomeModal />
+              <AccountStatusModal />
               <ReviewPromptGate />
               {children}
               </PricingProvider>

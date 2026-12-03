@@ -58,7 +58,7 @@ export type RequestOptions = {
   headers?: Record<string, string>;
 };
 
-export type SessionChangeReason = 'signed_in' | 'refreshed' | 'signed_out' | 'expired';
+export type SessionChangeReason = 'signed_in' | 'refreshed' | 'signed_out' | 'expired' | 'account_blocked' | 'account_suspended';
 export type SessionListener = (user: ApiUser | null, reason: SessionChangeReason) => void;
 
 export type ApiClientOptions = {
@@ -84,6 +84,7 @@ export type ApiClientOptions = {
 const SESSION_ENDING_CODES = new Set([
   'invalid_refresh_token',
   'account_blocked',
+  'account_suspended',
   'account_not_found',
   'not_an_admin',
 ]);
@@ -266,7 +267,11 @@ export function createApiClient(options: ApiClientOptions) {
         if (SESSION_ENDING_CODES.has(error.code)) {
           generation += 1;
           await forget();
-          notify('expired');
+          notify(
+            error.code === 'account_blocked' || error.code === 'account_suspended'
+              ? error.code
+              : 'expired',
+          );
         }
         throw error;
       }
@@ -404,6 +409,11 @@ export function createApiClient(options: ApiClientOptions) {
     try {
       return await send<T>(method, path, opts, token);
     } catch (error) {
+      if (token && isApiError(error) && (error.code === 'account_blocked' || error.code === 'account_suspended')) {
+        generation += 1;
+        await forget();
+        notify(error.code);
+      }
       // The guard refused the token before the handler ran, so a retry is
       // safe even for writes. Happens after a key rotation or clock skew.
       if (token && isApiError(error) && error.status === 401 && error.code === 'invalid_access_token') {

@@ -263,16 +263,16 @@ describe('session', () => {
     expect(authHeader(calls.at(-1)!.init)).toBe('Bearer access-2');
   });
 
-  it.each(['invalid_refresh_token', 'account_blocked'])('ends the session on %s and tells listeners', async (code) => {
+  it.each(['invalid_refresh_token', 'account_blocked', 'account_suspended'])('ends the session on %s and tells listeners', async (code) => {
     const store = memoryStore(stored(1));
-    const { fetch } = fakeFetch({ 'POST /v1/auth/refresh': () => apiError(code === 'account_blocked' ? 403 : 401, code) });
+    const { fetch } = fakeFetch({ 'POST /v1/auth/refresh': () => apiError(code === 'invalid_refresh_token' ? 401 : 403, code) });
     const api = createApiClient({ baseUrl: BASE, store, fetch });
     const listener = vi.fn();
     api.session.subscribe(listener);
     await expect(api.get('/v1/me')).rejects.toMatchObject({ code });
     expect(store.value()).toBeNull();
     expect(api.session.user()).toBeNull();
-    expect(listener).toHaveBeenCalledWith(null, 'expired');
+    expect(listener).toHaveBeenCalledWith(null, code === 'invalid_refresh_token' ? 'expired' : code);
   });
 
   it.each([

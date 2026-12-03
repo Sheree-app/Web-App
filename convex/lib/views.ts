@@ -8,9 +8,9 @@ import {
   type ConversationRole,
 } from "./roles";
 
-type Ctx = QueryCtx | MutationCtx;
-
 export type { PresenceView } from "./presence";
+
+type Ctx = QueryCtx | MutationCtx;
 
 /**
  * Wire shapes returned to the app. The client mirrors these in
@@ -314,3 +314,4 @@ export async function conversationViewer(
     displayName: viewer ? identityForRole(viewer, role).displayName : "You",
   };
 }
+

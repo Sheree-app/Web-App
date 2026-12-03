@@ -26,12 +26,15 @@ import {
   fetchBooking,
   updateConversationPriceCardStatus,
   upsertConversationPriceCard,
-} from "./lib/supabase";
+} from "./lib/sheree";
 import { peerIdOf } from "./lib/users";
 import { priceCardView, type PriceCardView } from "./lib/views";
 import { recordOutgoingMessage } from "./messages";
 
 const DEFAULT_TTL_HOURS = 24 * 7;
+const MAX_DESCRIPTION_LENGTH = 1000;
+const MAX_DURATION_LABEL_LENGTH = 60;
+const ALLOWED_CURRENCIES = new Set(["GHS"]);
 const MAX_PRICE_MINOR = 100_000_000; // GHS 1,000,000 ceiling on a single proposal
 
 /**
@@ -98,6 +101,17 @@ export const create = mutation({
       throw new MessagingError("invalid", "Enter a duration between 1 minute and 24 hours.");
     }
     const durationLabel = args.durationLabel.trim() || `${durationMinutes} min`;
+    if (durationLabel.length > MAX_DURATION_LABEL_LENGTH) {
+      throw new MessagingError("invalid", "That duration is too long.");
+    }
+    const description = args.description?.trim() || null;
+    if (description && description.length > MAX_DESCRIPTION_LENGTH) {
+      throw new MessagingError("invalid", "That description is too long.");
+    }
+    const currency = (args.currency ?? "GHS").trim().toUpperCase();
+    if (!ALLOWED_CURRENCIES.has(currency)) {
+      throw new MessagingError("invalid", "That currency is not supported.");
+    }
 
     const recipientId = peerIdOf(conversation, viewer._id);
     const now = Date.now();
@@ -108,9 +122,9 @@ export const create = mutation({
       creatorId: viewer._id,
       recipientId,
       serviceName,
-      description: args.description?.trim() || null,
+      description,
       priceMinor,
-      currency: args.currency ?? "GHS",
+      currency,
       durationMinutes,
       durationLabel,
       status: "sent",
@@ -273,7 +287,7 @@ export const getRaw = internalQuery({
  * EXISTING booking flow.
  *
  * This is the cross-system bridge, so it is verified rather than trusted: the
- * booking is re-read from Postgres with the service role key and every
+ * booking is re-read from Postgres through the Sheree API and every
  * relationship is checked against the price card before anything is written.
  * A client that invents a booking id, or points at someone else's booking, or
  * books at a different price, is rejected here.
@@ -407,12 +421,11 @@ export const publishToPlatform = internalAction({
         priceCardId: args.priceCardId,
       });
     } catch (error) {
+      console.error("[messaging] price card publish failed", error instanceof Error ? error.message : error);
       await ctx.runMutation(internal.priceCards.markPublishFailed, {
         priceCardId: args.priceCardId,
-        message:
-          error instanceof Error
-            ? error.message
-            : "This price card could not be published. Try again.",
+        // The cause goes to the logs; the stored text is shown to people.
+        message: "This price card could not be published. Try again.",
       });
     }
   },
@@ -470,7 +483,12 @@ export const syncBookedCards = internalAction({
     for (const entry of pending) {
       try {
         const booking = await fetchBooking(entry.bookingId);
-        if (!booking) continue;
+        if (!booking) {
+          await ctx.runMutation(internal.priceCards.markSyncAttempt, {
+            priceCardId: entry.priceCardId,
+          });
+          continue;
+        }
         await ctx.runMutation(internal.priceCards.applyBookingSync, {
           priceCardId: entry.priceCardId,
           bookingStatus: booking.status,
@@ -478,6 +496,11 @@ export const syncBookedCards = internalAction({
         });
       } catch (error) {
         console.warn("[Sheree messaging] booking sync skipped", error);
+        // Record the attempt so one failing card cannot sit at the head of the
+        // queue and starve every card behind it.
+        await ctx
+          .runMutation(internal.priceCards.markSyncAttempt, { priceCardId: entry.priceCardId })
+          .catch(() => undefined);
       }
     }
   },
@@ -486,9 +509,14 @@ export const syncBookedCards = internalAction({
 export const listUnsyncedBooked = internalQuery({
   args: {},
   handler: async (ctx): Promise<Array<{ priceCardId: Id<"priceCards">; bookingId: string }>> => {
+    // Unsettled cards only, least recently looked at first (null sorts before
+    // any timestamp). Every attempt stamps `bookingSyncedAt` and a terminal
+    // booking stamps `bookingSettledAt`, so each run moves on to new cards.
     const booked = await ctx.db
       .query("priceCards")
-      .withIndex("by_status_expiry", (q) => q.eq("status", "booked"))
+      .withIndex("by_status_settled_synced", (q) =>
+        q.eq("status", "booked").eq("bookingSettledAt", undefined),
+      )
       .take(100);
     return booked
       .filter((card): card is Doc<"priceCards"> & { bookingId: string } => Boolean(card.bookingId))
@@ -497,6 +525,16 @@ export const listUnsyncedBooked = internalQuery({
 });
 
 const TERMINAL_BOOKING_STATUSES = new Set(["cancelled", "completed", "no_show"]);
+
+/** Moves a card to the back of the sync queue without changing anything else. */
+export const markSyncAttempt = internalMutation({
+  args: { priceCardId: v.id("priceCards") },
+  handler: async (ctx, args) => {
+    const card = await ctx.db.get(args.priceCardId);
+    if (!card) return;
+    await ctx.db.patch(card._id, { bookingSyncedAt: Date.now() });
+  },
+});
 
 export const applyBookingSync = internalMutation({
   args: {
@@ -508,17 +546,26 @@ export const applyBookingSync = internalMutation({
     const card = await ctx.db.get(args.priceCardId);
     if (!card) return;
     const now = Date.now();
+    const terminal = TERMINAL_BOOKING_STATUSES.has(args.bookingStatus);
     if (card.bookingStatus !== args.bookingStatus) {
       await ctx.db.patch(card._id, {
         bookingStatus: args.bookingStatus,
         bookingSyncedAt: now,
+        ...(terminal ? { bookingSettledAt: now } : {}),
         updatedAt: now,
+      });
+    } else {
+      // Unchanged, but still stamped so the queue rotates; a card already
+      // holding a terminal status is settled and leaves the queue.
+      await ctx.db.patch(card._id, {
+        bookingSyncedAt: now,
+        ...(terminal && card.bookingSettledAt === undefined ? { bookingSettledAt: now } : {}),
       });
     }
     // A finished booking settles the thread. Only `archivedAt` is stamped here;
     // the actual deletion is a separate, later job driven by `conversations`
     // retention rules, so nothing is destroyed while a dispute could still open.
-    if (TERMINAL_BOOKING_STATUSES.has(args.bookingStatus)) {
+    if (terminal) {
       const conversation = await ctx.db.get(card.conversationId);
       if (conversation && conversation.lifecycle === "booked") {
         await ctx.db.patch(conversation._id, {
@@ -530,3 +577,4 @@ export const applyBookingSync = internalMutation({
     }
   },
 });
+

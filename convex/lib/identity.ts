@@ -1,26 +1,44 @@
+import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { ensureUserFromClaims } from "./users";
 
 type Ctx = QueryCtx | MutationCtx;
 
-export class MessagingError extends Error {
+const DEFAULT_PUBLIC_CODE = {
+  unauthenticated: "not_signed_in",
+  not_participant: "no_access",
+  not_allowed: "not_allowed",
+  not_found: "not_found",
+  rate_limited: "rate_limited",
+  invalid: "invalid_request",
+} as const;
+
+/**
+ * A user-facing messaging failure. It is a `ConvexError`, so the message
+ * survives to the client in production (a plain `Error` is redacted to
+ * "Server Error"). `data` is `{ code, message }` with a stable public `code`;
+ * `category` is the coarse internal bucket server code can branch on.
+ */
+export class MessagingError extends ConvexError<{ code: string; message: string }> {
   constructor(
-    public readonly code:
-      | "unauthenticated"
-      | "not_participant"
-      | "not_allowed"
-      | "not_found"
-      | "invalid",
+    public readonly category: keyof typeof DEFAULT_PUBLIC_CODE,
     message: string,
+    publicCode?: string,
   ) {
-    super(message);
+    super({ code: publicCode ?? DEFAULT_PUBLIC_CODE[category], message });
+    // ConvexError renders its data as the message; keep the plain text.
+    this.message = message;
     this.name = "MessagingError";
+  }
+
+  get code(): string {
+    return this.data.code;
   }
 }
 
 /**
- * The authenticated Sheree user id (Supabase `users.id`), taken from the
+ * The authenticated Sheree user id (Postgres `users.id`), taken from the
  * verified JWT `sub` claim. This is the only identity the messaging backend
  * trusts — never a client-supplied id, and never the current app mode.
  */
@@ -101,7 +119,7 @@ export async function requireParticipantConversation(
 ): Promise<Doc<"conversations">> {
   const conversation = await ctx.db.get(conversationId);
   if (!conversation) {
-    throw new MessagingError("not_found", "This conversation is no longer available.");
+    throw new MessagingError("not_found", "This conversation is no longer available.", "conversation_unavailable");
   }
   assertParticipant(conversation, userId);
   return conversation;
@@ -116,3 +134,4 @@ export async function viewerOrNull(ctx: Ctx): Promise<Doc<"users"> | null> {
     .withIndex("by_external_id", (q) => q.eq("externalId", identity.subject))
     .unique();
 }
+

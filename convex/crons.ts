@@ -50,4 +50,17 @@ crons.daily(
   {},
 );
 
+// Uploads that never became a message (abandoned, or pushed straight at the
+// upload URL) are removed once a day old.
+crons.daily(
+  "delete orphan chat uploads",
+  { hourUTC: 4, minuteUTC: 15 },
+  internal.lifecycle.deleteOrphanBlobs,
+  {},
+);
+
+// Rate-limit windows that ended are dropped so the counter table stays small.
+crons.interval("sweep rate limits", { hours: 1 }, internal.lifecycle.sweepRateLimits, {});
+
 export default crons;
+

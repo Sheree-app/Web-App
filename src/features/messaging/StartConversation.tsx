@@ -1,6 +1,6 @@
 "use client";
 import { useState, type ReactNode } from "react";
-import { useMutation } from "convex/react";
+import { useAction } from "convex/react";
 import { useRouter, usePathname } from "next/navigation";
 import { MessageCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -81,7 +81,7 @@ function StartConnected({
   professionalId: string;
   ownUserId?: string;
 }) {
-  const create = useMutation(api.conversations.getOrCreateDirect);
+  const create = useAction(api.conversations.getOrCreateDirect);
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");

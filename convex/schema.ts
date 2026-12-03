@@ -5,7 +5,7 @@ import { v } from "convex/values";
  * Sheree messaging schema.
  *
  * Identity note: a Sheree user has exactly one authenticated account
- * (`users.externalId` mirrors the Supabase `users.id`). Owning a professional
+ * (`users.externalId` mirrors the Postgres `users.id`). Owning a professional
  * profile does NOT make that account a professional everywhere — a user can be
  * the customer in one thread and the professional in another.
  *
@@ -32,6 +32,8 @@ export const conversationLifecycle = v.union(
   v.literal("booked"),
   v.literal("settled"),
   v.literal("purge_eligible"),
+  /** Terminal: contents wiped, tombstone kept. Never selected by the purge job again. */
+  v.literal("purged"),
 );
 
 export const messageKind = v.union(
@@ -96,7 +98,7 @@ export const conversationRole = v.union(
 export default defineSchema({
   /**
    * Mirror of the authenticated Sheree user. Only the fields messaging needs to
-   * render a thread are denormalised here; Supabase remains the source of truth
+   * render a thread are denormalised here; Postgres remains the source of truth
    * and `syncProfiles` refreshes these from Postgres.
    */
   users: defineTable({
@@ -125,6 +127,17 @@ export default defineSchema({
     /** Account-level role: informational only, never conversation role. */
     role: v.union(v.literal("customer"), v.literal("professional")),
     syncedAt: v.number(),
+    /**
+     * When Postgres last confirmed this account owns a live professional
+     * profile. Gates being the peer of a new thread, and caches the check so
+     * `getOrCreateDirect` does not hit the API on every open.
+     */
+    professionalVerifiedAt: v.optional(v.number()),
+    /**
+     * Set when the account is deleted. The row survives as a tombstone so ids on
+     * the counterpart's threads still resolve, but nothing may target it again.
+     */
+    deletedAt: v.optional(v.number()),
   }).index("by_external_id", ["externalId"]),
 
   /**
@@ -275,7 +288,9 @@ export default defineSchema({
     createdAt: v.number(),
   })
     .index("by_conversation", ["conversationId"])
-    .index("by_owner", ["ownerId"]),
+    .index("by_owner", ["ownerId"])
+    /** Lets a send refuse a blob that is already attached to another message. */
+    .index("by_storage", ["storageId"]),
 
   /**
    * A conversation-only custom service proposal. It is never inserted into
@@ -303,7 +318,10 @@ export default defineSchema({
     bookingReference: v.union(v.string(), v.null()),
     bookingStartsAt: v.union(v.number(), v.null()),
     bookingStatus: v.union(v.string(), v.null()),
+    /** Last time the sync job looked at this card, successfully or not. */
     bookingSyncedAt: v.union(v.number(), v.null()),
+    /** Set once the booking reached a terminal state; the sync job skips it. */
+    bookingSettledAt: v.optional(v.number()),
     expiresAt: v.union(v.number(), v.null()),
     /**
      * Set once the card has been mirrored into Postgres. The booking RPC reads
@@ -317,7 +335,9 @@ export default defineSchema({
     .index("by_conversation_created", ["conversationId", "createdAt"])
     .index("by_message", ["messageId"])
     .index("by_booking", ["bookingId"])
-    .index("by_status_expiry", ["status", "expiresAt"]),
+    .index("by_status_expiry", ["status", "expiresAt"])
+    /** Sync queue: unsettled booked cards, least recently looked at first. */
+    .index("by_status_settled_synced", ["status", "bookingSettledAt", "bookingSyncedAt"]),
 
   /**
    * Idempotency guard so a retried `sendText` (network retry, optimistic UI
@@ -329,5 +349,20 @@ export default defineSchema({
     clientMessageId: v.string(),
     messageId: v.id("messages"),
     createdAt: v.number(),
-  }).index("by_client_message_id", ["authorId", "clientMessageId"]),
+  })
+    .index("by_client_message_id", ["authorId", "clientMessageId"])
+    .index("by_conversation", ["conversationId"]),
+
+  /**
+   * Fixed-window counters for send throttling (see `lib/rateLimit.ts`). One row
+   * per key such as `msg:<userId>`; stale rows are swept by a cron.
+   */
+  rateLimits: defineTable({
+    key: v.string(),
+    windowStart: v.number(),
+    count: v.number(),
+  })
+    .index("by_key", ["key"])
+    .index("by_window_start", ["windowStart"]),
 });
+
