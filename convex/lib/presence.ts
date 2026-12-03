@@ -114,3 +114,4 @@ export function deriveTyping(
   if (now - typingAt > TYPING_WINDOW_MS) return null;
   return typingAt;
 }
+

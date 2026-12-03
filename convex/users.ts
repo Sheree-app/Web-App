@@ -7,7 +7,7 @@ import {
   query,
 } from "./_generated/server";
 import { MessagingError, viewerOrNull } from "./lib/identity";
-import { fetchProfileSnapshots } from "./lib/supabase";
+import { fetchProfileSnapshots } from "./lib/sheree";
 import { ensureUserFromClaims } from "./lib/users";
 
 /** The signed-in user's messaging identity, or null before first sync. */
@@ -125,4 +125,5 @@ export const applyProfiles = internalMutation({
     }
   },
 });
+
 

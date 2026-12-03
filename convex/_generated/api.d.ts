@@ -10,9 +10,13 @@
 
 import type * as conversations from "../conversations.js";
 import type * as crons from "../crons.js";
+import type * as lib_errors from "../lib/errors.js";
 import type * as lib_identity from "../lib/identity.js";
 import type * as lib_presence from "../lib/presence.js";
+import type * as lib_rateLimit from "../lib/rateLimit.js";
 import type * as lib_roles from "../lib/roles.js";
+import type * as lib_safeCompare from "../lib/safeCompare.js";
+import type * as lib_sheree from "../lib/sheree.js";
 import type * as lib_supabase from "../lib/supabase.js";
 import type * as lib_users from "../lib/users.js";
 import type * as lib_views from "../lib/views.js";
@@ -33,9 +37,13 @@ import type {
 declare const fullApi: ApiFromModules<{
   conversations: typeof conversations;
   crons: typeof crons;
+  "lib/errors": typeof lib_errors;
   "lib/identity": typeof lib_identity;
   "lib/presence": typeof lib_presence;
+  "lib/rateLimit": typeof lib_rateLimit;
   "lib/roles": typeof lib_roles;
+  "lib/safeCompare": typeof lib_safeCompare;
+  "lib/sheree": typeof lib_sheree;
   "lib/supabase": typeof lib_supabase;
   "lib/users": typeof lib_users;
   "lib/views": typeof lib_views;

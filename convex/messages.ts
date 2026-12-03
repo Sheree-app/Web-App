@@ -11,6 +11,13 @@ import {
   requireViewer,
   viewerOrNull,
 } from "./lib/identity";
+import {
+  consumeRateLimit,
+  MESSAGE_LIMIT,
+  MESSAGE_WINDOW_MS,
+  PUSH_LIMIT,
+  PUSH_WINDOW_MS,
+} from "./lib/rateLimit";
 import { identityForRole, nameResolverFor, roleIn } from "./lib/roles";
 import { peerIdOf } from "./lib/users";
 import { enrichMessage, previewFor, type MessageView } from "./lib/views";
@@ -25,6 +32,8 @@ const MAX_VOICE_MILLIS = 10 * 60 * 1000;
 const MIN_VOICE_MILLIS = 1000;
 /** Matches the recorder's own ceiling; anything larger is a malformed client. */
 const MAX_VOICE_BYTES = 12 * 1024 * 1024;
+/** Matches the client's image limit (`MAX_IMAGE_BYTES` in `src/lib/media`). */
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 /**
  * Short-lived URL the app PUTs an image to. Chat images go to Convex storage
@@ -37,6 +46,46 @@ export const generateUploadUrl = mutation({
     return ctx.storage.generateUploadUrl();
   },
 });
+
+/**
+ * Reads what Convex actually stored for an upload. Size and content type come
+ * from the `_storage` system table, never from the client's arguments, and a
+ * blob already attached to another message cannot be claimed a second time.
+ */
+async function readUpload(
+  ctx: MutationCtx,
+  storageId: Id<"_storage">,
+  kind: "image" | "voice",
+): Promise<{ sizeBytes: number; mimeType: string }> {
+  const file = await ctx.db.system.get(storageId);
+  if (!file) {
+    throw new MessagingError("invalid", "That upload is no longer available. Try again.", "upload_unavailable");
+  }
+  const taken = await ctx.db
+    .query("attachments")
+    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+    .first();
+  if (taken) {
+    throw new MessagingError("not_allowed", "That file has already been sent.");
+  }
+  const mimeType = file.contentType ?? "";
+  if (kind === "image") {
+    if (!mimeType.startsWith("image/")) {
+      throw new MessagingError("invalid", "Only images can be shared in a conversation.");
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      throw new MessagingError("invalid", "That photo is too large to send.", "file_too_large");
+    }
+  } else {
+    if (!mimeType.startsWith("audio/")) {
+      throw new MessagingError("invalid", "Only audio can be sent as a voice note.");
+    }
+    if (file.size > MAX_VOICE_BYTES) {
+      throw new MessagingError("invalid", "That voice note is too large to send.", "file_too_large");
+    }
+  }
+  return { sizeBytes: file.size, mimeType };
+}
 
 function trimmed(value: string, max: number, label: string): string {
   const clean = value.trim();
@@ -73,6 +122,18 @@ export async function recordOutgoingMessage(
   kind: "text" | "image" | "voice" | "price_card",
   now: number,
 ): Promise<void> {
+  // Throwing here rolls the whole send back, so a throttled message leaves no
+  // trace. Applies to every kind, including price cards.
+  const allowed = await consumeRateLimit(
+    ctx,
+    `msg:${authorId}`,
+    MESSAGE_LIMIT,
+    MESSAGE_WINDOW_MS,
+    now,
+  );
+  if (!allowed) {
+    throw new MessagingError("rate_limited", "You are sending messages too quickly. Wait a moment.");
+  }
   await ctx.db.patch(conversation._id, {
     lastMessageAt: now,
     lastMessagePreview: preview,
@@ -85,6 +146,10 @@ export async function recordOutgoingMessage(
   // Incrementing the peer's counter keeps the Messages badge O(1) instead of
   // re-scanning the thread on every render.
   const peerId = peerIdOf(conversation, authorId);
+  const peer = await ctx.db.get(peerId);
+  if (peer?.deletedAt) {
+    throw new MessagingError("not_allowed", "This account is no longer available.");
+  }
   const state = await ctx.db
     .query("readStates")
     .withIndex("by_conversation_user", (q) =>
@@ -116,7 +181,16 @@ async function notifyRecipient(
   preview: string,
 ): Promise<void> {
   const peer = await ctx.db.get(peerIdOf(conversation, author._id));
-  if (!peer) return;
+  if (!peer || peer.deletedAt) return;
+  // One push per sender per thread per window; the message itself still lands
+  // and the unread badge still updates.
+  const pushAllowed = await consumeRateLimit(
+    ctx,
+    `push:${conversation._id}:${author._id}`,
+    PUSH_LIMIT,
+    PUSH_WINDOW_MS,
+  );
+  if (!pushAllowed) return;
   const role = await roleIn(ctx, conversation, author._id);
   await ctx.scheduler.runAfter(0, internal.notifications.notifyMessage, {
     conversationId: conversation._id,
@@ -239,9 +313,7 @@ export const sendImage = mutation({
       };
     }
 
-    if (!args.mimeType.startsWith("image/")) {
-      throw new MessagingError("invalid", "Only images can be shared in a conversation.");
-    }
+    const upload = await readUpload(ctx, args.storageId, "image");
     const replyToMessageId = await validateReplyTarget(
       ctx,
       conversation._id,
@@ -255,10 +327,10 @@ export const sendImage = mutation({
       ownerId: viewer._id,
       storageId: args.storageId,
       status: "ready",
-      mimeType: args.mimeType,
+      mimeType: upload.mimeType,
       width: Math.min(Math.max(Math.round(args.width) || 1, 1), MAX_IMAGE_EDGE),
       height: Math.min(Math.max(Math.round(args.height) || 1, 1), MAX_IMAGE_EDGE),
-      sizeBytes: Math.max(Math.round(args.sizeBytes) || 0, 0),
+      sizeBytes: upload.sizeBytes,
       createdAt: now,
     });
 
@@ -301,8 +373,9 @@ export const sendImage = mutation({
  * Voice notes reuse the image attachments table — same private, participant-gated
  * storage — but carry a duration instead of dimensions. The message body stays
  * empty: a voice note is the message, so there is nothing to caption. Length and
- * size are both clamped here rather than trusted from the client, so a malformed
- * or hostile client cannot store an unbounded recording.
+ * size are both enforced here - size and type from Convex's own storage record,
+ * not from the client - so a malformed or hostile client cannot store an
+ * unbounded recording.
  */
 export const sendVoice = mutation({
   args: {
@@ -337,19 +410,13 @@ export const sendVoice = mutation({
       };
     }
 
-    if (!args.mimeType.startsWith("audio/")) {
-      throw new MessagingError("invalid", "Only audio can be sent as a voice note.");
-    }
+    const upload = await readUpload(ctx, args.storageId, "voice");
     const durationMillis = Math.round(args.durationMillis) || 0;
     if (durationMillis < MIN_VOICE_MILLIS) {
       throw new MessagingError("invalid", "That voice note is too short to send.");
     }
     if (durationMillis > MAX_VOICE_MILLIS) {
       throw new MessagingError("invalid", "Voice notes can be up to 10 minutes long.");
-    }
-    const sizeBytes = Math.max(Math.round(args.sizeBytes) || 0, 0);
-    if (sizeBytes > MAX_VOICE_BYTES) {
-      throw new MessagingError("invalid", "That voice note is too large to send.");
     }
 
     const replyToMessageId = await validateReplyTarget(
@@ -365,9 +432,9 @@ export const sendVoice = mutation({
       storageId: args.storageId,
       kind: "voice",
       status: "ready",
-      mimeType: args.mimeType,
+      mimeType: upload.mimeType,
       durationMillis,
-      sizeBytes,
+      sizeBytes: upload.sizeBytes,
       createdAt: now,
     });
 
@@ -474,3 +541,4 @@ export const remove = mutation({
     return previewFor({ ...message, deletedAt: Date.now() });
   },
 });
+

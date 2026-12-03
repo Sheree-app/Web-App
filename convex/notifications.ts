@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { internalAction } from "./_generated/server";
-import { sendMessageNotification } from "./lib/supabase";
+import { sendMessageNotification } from "./lib/sheree";
 
 /**
  * Chat notifications deliberately reuse Sheree's existing notification system:
@@ -54,3 +54,4 @@ export const notifyPriceCard = internalAction({
     }
   },
 });
+

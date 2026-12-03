@@ -1,11 +1,12 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { serviceUnavailable } from "./errors";
 
 const DEFAULT_USERNAME = "Sheree member";
 
 /**
- * The verified JWT claims Convex exposes for a Supabase access token. Only
- * `subject` is authoritative (it is Supabase `auth.uid()`); the rest are used
+ * The verified JWT claims Convex exposes for a Sheree API token. Only
+ * `subject` is authoritative (it is the account's `users.id`); the rest are used
  * as a first-paint fallback and corrected from Postgres by `syncProfiles`.
  */
 type IdentityClaims = {
@@ -30,7 +31,7 @@ export function avatarFromClaims(identity: IdentityClaims): string | null {
 /**
  * Finds or creates the local mirror of the authenticated Sheree user, seeded
  * from JWT claims. Safe to call on every conversation entry point: it never
- * duplicates a row, and it never needs the Supabase service key.
+ * duplicates a row, and it never needs the Sheree API.
  */
 export async function ensureUserFromClaims(
   ctx: MutationCtx,
@@ -59,7 +60,7 @@ export async function ensureUserFromClaims(
     syncedAt: 0,
   });
   const created = await ctx.db.get(id);
-  if (!created) throw new Error("Messaging identity could not be created.");
+  if (!created) throw serviceUnavailable("Messaging identity could not be created.");
   return created;
 }
 
@@ -89,7 +90,7 @@ export async function ensurePlaceholderUser(
     syncedAt: 0,
   });
   const created = await ctx.db.get(id);
-  if (!created) throw new Error("Messaging participant could not be created.");
+  if (!created) throw serviceUnavailable("Messaging participant could not be created.");
   return created;
 }
 
@@ -109,7 +110,8 @@ export function peerIdOf(
 ): Id<"users"> {
   const peer = conversation.participantIds.find((id) => id !== viewerId);
   if (!peer) {
-    throw new Error("Conversation does not have exactly two participants.");
+    throw serviceUnavailable("Conversation does not have exactly two participants.");
   }
   return peer;
 }
+

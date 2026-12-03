@@ -2,10 +2,15 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
-import { mutation, query } from "./_generated/server";
+import {
+  action,
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+} from "./_generated/server";
 import {
   MessagingError,
-  ensureViewer,
   orderedParticipants,
   participantKeyFor,
   requireParticipantConversation,
@@ -21,18 +26,19 @@ import {
   type ConversationRole,
   type ConversationRoles,
 } from "./lib/roles";
-import { ensurePlaceholderUser, peerIdOf } from "./lib/users";
+import { fetchHasProfessionalProfile, fetchPostOrigin } from "./lib/sheree";
+import { ensurePlaceholderUser, ensureUserFromClaims, peerIdOf } from "./lib/users";
+import {
+  derivePresence,
+  presenceIsVisible,
+  presenceRowFor,
+} from "./lib/presence";
 import {
   conversationPeer,
   conversationReadReceipt,
   type ConversationReadReceipt,
   type ConversationSummary,
 } from "./lib/views";
-import {
-  derivePresence,
-  presenceIsVisible,
-  presenceRowFor,
-} from "./lib/presence";
 
 const originKindValidator = v.union(
   v.literal("profile"),
@@ -110,22 +116,129 @@ async function findPairThread(
  * on the account pair, so a later context where the roles are reversed creates
  * its own thread instead of silently merging with this one.
  */
-export const getOrCreateDirect = mutation({
+/** How long a confirmed professional profile is trusted before re-checking. */
+const PEER_VERIFY_TTL_MS = 24 * 3_600_000;
+
+/** When the peer was last confirmed as a professional, or null if never. */
+export const peerVerifiedAt = internalQuery({
+  args: { peerExternalId: v.string() },
+  handler: async (ctx, args): Promise<number | null> => {
+    const peer = await ctx.db
+      .query("users")
+      .withIndex("by_external_id", (q) => q.eq("externalId", args.peerExternalId))
+      .unique();
+    return peer?.professionalVerifiedAt ?? null;
+  },
+});
+
+/**
+ * Public entry point for starting a thread.
+ *
+ * An action rather than a mutation, because the peer has to be proven to be a
+ * real, non-deleted professional against Postgres (through the Sheree API) before any row
+ * is written - otherwise anyone could create placeholder users and push
+ * notifications to arbitrary ids. The check is cached on the peer's user doc
+ * for `PEER_VERIFY_TTL_MS`. The origin post is re-read server-side: it must
+ * exist, be published and belong to the peer, and its image is taken from
+ * Postgres rather than from the client.
+ */
+export const getOrCreateDirect = action({
   args: {
     peerExternalId: v.string(),
     originKind: originKindValidator,
     /** Defaults to `professional_contact`; the only context produced today. */
     context: v.optional(contextValidator),
     originPostId: v.optional(v.string()),
+    /** Ignored: the image is derived from `originPostId`. Kept for older builds. */
+    originImageUrl: v.optional(v.string()),
+  },
+  handler: async (ctx, args): Promise<Id<"conversations">> => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity?.subject) {
+      throw new MessagingError("unauthenticated", "Sign in to use messages.");
+    }
+    if (args.peerExternalId === identity.subject) {
+      throw new MessagingError("invalid", "You cannot start a conversation with yourself.");
+    }
+
+    const now = Date.now();
+    const verifiedAt = await ctx.runQuery(internal.conversations.peerVerifiedAt, {
+      peerExternalId: args.peerExternalId,
+    });
+    let verifiedNow: number | undefined;
+    if (verifiedAt === null || now - verifiedAt > PEER_VERIFY_TTL_MS) {
+      if (!(await fetchHasProfessionalProfile(args.peerExternalId))) {
+        throw new MessagingError("invalid", "This professional cannot be messaged right now.", "peer_unavailable");
+      }
+      verifiedNow = now;
+    }
+
+    let originPostId: string | undefined;
+    let originImageUrl: string | undefined;
+    if (args.originPostId) {
+      const post = await fetchPostOrigin(args.originPostId);
+      if (!post || post.ownerUserId !== args.peerExternalId) {
+        throw new MessagingError("invalid", "That post is no longer available.", "post_unavailable");
+      }
+      originPostId = args.originPostId;
+      originImageUrl = post.imageUrl ?? undefined;
+    }
+
+    const claim = (value: unknown) => (typeof value === "string" ? value : undefined);
+    const claims = identity as unknown as Record<string, unknown>;
+    return ctx.runMutation(internal.conversations.createDirect, {
+      viewer: {
+        subject: identity.subject,
+        name: claim(claims.name),
+        picture: claim(claims.picture),
+        username: claim(claims.username),
+      },
+      peerExternalId: args.peerExternalId,
+      peerVerifiedAt: verifiedNow,
+      originKind: args.originKind,
+      originPostId,
+      originImageUrl,
+    });
+  },
+});
+
+/**
+ * Deterministically resolves the 1-to-1 thread for the CURRENT CONTEXT.
+ *
+ * Internal: only `getOrCreateDirect` reaches it, after the peer and the origin
+ * post have been verified. Every entry point in the app is "this user is
+ * contacting that professional", so the caller is the customer and the peer is
+ * the professional - recorded explicitly here, whatever mode either of them
+ * happens to be browsing in.
+ *
+ * Uniqueness is keyed on `contextKey` (`customerUserId:professionalUserId`), not
+ * on the account pair, so a later context where the roles are reversed creates
+ * its own thread instead of silently merging with this one.
+ */
+export const createDirect = internalMutation({
+  args: {
+    viewer: v.object({
+      subject: v.string(),
+      name: v.optional(v.string()),
+      picture: v.optional(v.string()),
+      username: v.optional(v.string()),
+    }),
+    peerExternalId: v.string(),
+    peerVerifiedAt: v.optional(v.number()),
+    originKind: originKindValidator,
+    originPostId: v.optional(v.string()),
     originImageUrl: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const viewer = await ensureViewer(ctx);
+    const viewer = await ensureUserFromClaims(ctx, args.viewer);
     if (args.peerExternalId === viewer.externalId) {
       throw new MessagingError("invalid", "You cannot start a conversation with yourself.");
     }
 
     const peer = await ensurePlaceholderUser(ctx, args.peerExternalId);
+    if (args.peerVerifiedAt !== undefined) {
+      await ctx.db.patch(peer._id, { professionalVerifiedAt: args.peerVerifiedAt });
+    }
     const roles: ConversationRoles = {
       customerId: viewer._id,
       professionalId: peer._id,
@@ -227,6 +340,7 @@ async function summarize(
   viewer: Doc<"users">,
   knownRole: ConversationRole | null,
 ): Promise<ConversationSummary | null> {
+  if (conversation.lifecycle === "purged") return null;
   const viewerRole = knownRole ?? (await roleIn(ctx, conversation, viewer._id));
   if (!viewerRole) return null;
 
@@ -269,7 +383,7 @@ async function summarize(
 }
 
 function isLive(conversation: Doc<"conversations">): boolean {
-  return conversation.lifecycle !== "purge_eligible";
+  return conversation.lifecycle !== "purge_eligible" && conversation.lifecycle !== "purged";
 }
 
 /**
@@ -443,6 +557,9 @@ export const readReceipt = query({
   },
 });
 
+/** Upper bound on read-state rows scanned for the badge. */
+const UNREAD_SCAN_LIMIT = 200;
+
 /**
  * Total unread messages for the Messages badge.
  *
@@ -458,7 +575,7 @@ export const unreadTotal = query({
     const states = await ctx.db
       .query("readStates")
       .withIndex("by_user", (q) => q.eq("userId", viewer._id))
-      .collect();
+      .take(UNREAD_SCAN_LIMIT);
     let total = 0;
     for (const state of states) {
       if (state.unreadCount <= 0) continue;
@@ -475,7 +592,12 @@ export const unreadTotal = query({
   },
 });
 
-/** Marks a thread as eligible for the cleanup job once its booking has settled. */
+/**
+ * Marks a thread as eligible for the cleanup job. Only an `active` thread can be
+ * settled by hand: a `booked` thread has a live booking (or a possible dispute)
+ * and settles through `applyBookingSync` once that booking is terminal, so
+ * history is never queued for deletion underneath it.
+ */
 export const markSettled = mutation({
   args: { conversationId: v.id("conversations") },
   handler: async (ctx, args) => {
@@ -485,7 +607,13 @@ export const markSettled = mutation({
       args.conversationId,
       viewer._id,
     );
-    if (conversation.lifecycle === "purge_eligible") return conversation.lifecycle;
+    if (conversation.lifecycle === "booked") {
+      throw new MessagingError(
+        "not_allowed",
+        "This conversation has a booking and will close once the booking is finished.",
+      );
+    }
+    if (conversation.lifecycle !== "active") return conversation.lifecycle;
     await ctx.db.patch(conversation._id, {
       lifecycle: "settled",
       archivedAt: Date.now(),
@@ -496,3 +624,4 @@ export const markSettled = mutation({
 });
 
 export { peerIdOf };
+

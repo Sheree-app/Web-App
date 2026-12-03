@@ -1,8 +1,10 @@
 import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import type { MutationCtx } from "./_generated/server";
+import { internal } from "./_generated/api";
 import { internalMutation, mutation } from "./_generated/server";
 import { MessagingError } from "./lib/identity";
+import { safeEqual } from "./lib/safeCompare";
 import { resolveConversationRoles, roleFieldsFor } from "./lib/roles";
 
 /**
@@ -45,6 +47,8 @@ type BackfillArgs = {
   resetProfileSync?: boolean;
   dryRun?: boolean;
 };
+
+type BackfillResult = Awaited<ReturnType<typeof runBackfill>>;
 
 /**
  * The migration body, shared by the internal and operator entry points. Kept out
@@ -122,7 +126,18 @@ export const backfillConversationRoles = internalMutation({
     /** Reports what would change without writing anything. */
     dryRun: v.optional(v.boolean()),
   },
-  handler: async (ctx, args) => runBackfill(ctx, args),
+  handler: async (ctx, args): Promise<BackfillResult> => {
+    const result = await runBackfill(ctx, args);
+    // Continue from where this page stopped instead of restarting at the first
+    // row on the next cron tick. A dry run writes nothing, so it never chains.
+    if (!result.isDone && result.nextCursor && !result.dryRun) {
+      await ctx.scheduler.runAfter(0, internal.maintenance.backfillConversationRoles, {
+        batchSize: args.batchSize,
+        cursor: result.nextCursor,
+      });
+    }
+    return result;
+  },
 });
 
 /**
@@ -149,9 +164,10 @@ export const migrateConversationRoles = mutation({
         "Set MESSAGING_MAINTENANCE_KEY on this Convex deployment to run the migration.",
       );
     }
-    if (args.key !== expected) {
+    if (!safeEqual(args.key, expected)) {
       throw new MessagingError("not_allowed", "The maintenance key is not valid.");
     }
     return runBackfill(ctx, args);
   },
 });
+
