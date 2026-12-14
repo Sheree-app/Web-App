@@ -3,8 +3,9 @@ import { BookingFlow } from "@/features/booking/BookingFlow";
 import { Suspense } from "react";
 
 /**
- * Booking lives behind sign-in: the deposit flow needs an account, and every
- * step writes to the customer's own bookings.
+ * Open to everyone: signed out, BookingFlow books as a guest (name and phone
+ * number, updates on WhatsApp). A price card still needs the account it was
+ * sent to.
  *
  * The screen brings its own step navigation — back control, the 1/3 progress
  * bar and the call button — exactly as the app renders it, so no app bar here.
