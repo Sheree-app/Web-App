@@ -3,7 +3,7 @@ import { usePricing } from "@/providers/pricing-provider";
 import { bookingDueNow, feeLabel, toCedis, formatMoney } from "@/lib/pricing";
 import type { BookingSnapshot } from "./api";
 
-import { Skeleton, Spinner, Textarea } from "@/components/ui";
+import { Input, Skeleton, Spinner, Textarea } from "@/components/ui";
 import {
   BookingAvailabilityError,
   bookingAvailabilityAlert,
@@ -22,6 +22,16 @@ import {
   type CustomPriceCard,
   type DayState,
 } from "@/features/booking/api";
+import {
+  fetchGuestBookingStatus,
+  initializeGuestDeposit,
+  looksLikePhone,
+  rememberGuestDetails,
+  reserveGuestBooking,
+  saveGuestBooking,
+  savedGuestDetails,
+} from "@/features/booking/guest";
+import { useAuth } from "@/providers/auth-provider";
 import { BookingConfirmation } from "@/features/messaging/BookingConfirmation";
 import { useConvex } from "convex/react";
 import { api as convexApi } from "../../../convex/_generated/api";
@@ -44,6 +54,7 @@ import {
   ChevronRight,
   Home,
   MapPin,
+  MessageCircle,
   Phone,
   ShieldCheck,
   Sparkles,
@@ -98,6 +109,10 @@ const EMPTY_FULFILMENT: BookingFulfilment = {
  * Booking, in the three decisions the app asks for: which day, which time, and
  * a last look at the money. The deposit handoff is identical — reserve
  * server-side, hand off to Paystack, and let `/booking/return` confirm.
+ *
+ * Signed out, it is a guest booking (features/booking/guest.ts): the summary
+ * also asks for a name and phone number, and the Sheree team sends the
+ * booking updates on WhatsApp. Price cards still need an account.
  */
 export function BookingFlow({ professionalId }: { professionalId: string }) {
   const pricing = usePricing();
@@ -107,12 +122,21 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
   const searchParams = useSearchParams();
   const { toast } = useToast();
   const { status: messagingStatus } = useMessaging();
+  const { user, loading: authLoading } = useAuth();
   // Undefined when messaging isn't configured (no Convex provider).
   const convex = useConvex() as ReturnType<typeof useConvex> | undefined;
   const serviceId = searchParams.get("service") ?? "";
   /** Set when the customer arrived from a conversation price card. */
   const priceCardId = searchParams.get("priceCard") ?? "";
   const isCustomBooking = Boolean(priceCardId);
+  /** Nobody signed in: book with a name and phone number instead. */
+  const guest = !authLoading && !user && !isCustomBooking;
+  const [guestName, setGuestName] = useState("");
+  const [guestPhone, setGuestPhone] = useState("");
+  const [guestToken, setGuestToken] = useState("");
+  const [guestTouched, setGuestTouched] = useState(false);
+  const guestNameValid = guestName.trim().length > 0;
+  const guestPhoneValid = looksLikePhone(guestPhone);
 
   const [step, setStep] = useState<Step>("date");
   /**
@@ -241,6 +265,21 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
     };
   }, [cardGate, convex, priceCardId, professionalId]);
 
+  // A price card belongs to a conversation, so it needs the account behind it.
+  useEffect(() => {
+    if (authLoading || user || !priceCardId) return;
+    const here = `${window.location.pathname}${window.location.search}`;
+    router.replace(`/sign-in?next=${encodeURIComponent(here)}`);
+  }, [authLoading, priceCardId, router, user]);
+
+  // A returning guest's name and number, from their last booking here.
+  useEffect(() => {
+    if (!guest) return;
+    const saved = savedGuestDetails();
+    setGuestName((current) => current || saved.name);
+    setGuestPhone((current) => current || saved.phone);
+  }, [guest]);
+
   // A catalogue booking always starts from a chosen service. A price-card
   // booking already has one, so it never redirects to the service menu.
   useEffect(() => {
@@ -339,6 +378,10 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
 
   const confirm = async () => {
     if (!service || !selectedDate || !selectedTime) return;
+    if (guest && (!guestNameValid || !guestPhoneValid)) {
+      setGuestTouched(true);
+      return;
+    }
     setSaving(true);
     // Professionals and availability are Ghana-first (Africa/Accra, UTC year-round).
     const start = new Date(`${selectedDate}T${selectedTime}:00Z`);
@@ -346,7 +389,43 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
     try {
       let id = bookingId;
       let stored = snapshot;
-      if (!id) {
+      let token = guestToken;
+      if (!id && guest) {
+        const name = guestName.trim();
+        const booking = await reserveGuestBooking({
+          serviceId: service.id,
+          startsAt: start.toISOString(),
+          notes,
+          mobileService,
+          name,
+          phone: guestPhone.trim(),
+        });
+        rememberGuestDetails({ name, phone: guestPhone.trim() });
+        stored = booking.snapshot;
+        setSnapshot(stored);
+        id = booking.id;
+        token = booking.token;
+        setBookingId(id);
+        setGuestToken(token);
+        setBookingReference(booking.reference);
+        const status = booking.status === "confirmed" ? "confirmed" : "requested";
+        setBookingStatus(status);
+        saveGuestBooking({
+          bookingId: id,
+          token,
+          name,
+          phone: guestPhone.trim(),
+          professionalKey: professionalId,
+          professionalName: professionalName || "your beautician",
+          serviceName: service.name,
+          date: selectedDate,
+          time: selectedTime,
+          reference: booking.reference,
+          // Paid bookings land on their approved status; only "requested" needs saying.
+          status,
+          dueNow: toCedis(bookingDueNow(stored)),
+        });
+      } else if (!id) {
         // A price-card booking goes through the conversation RPC, which reads
         // the mirrored price itself. `service.id` is never sent for it.
         const booking = customCard
@@ -378,10 +457,10 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
         return;
       }
 
-      const session = await initializeDeposit(id);
+      const session = guest ? await initializeGuestDeposit(id, token) : await initializeDeposit(id);
       if (session.paid) {
         // Nothing was due: the server promoted the booking straight away.
-        const status = await fetchBookingStatus(id).catch(() => null);
+        const status = await (guest ? fetchGuestBookingStatus(id, token) : fetchBookingStatus(id)).catch(() => null);
         if (status === "confirmed" || status === "requested") setBookingStatus(status);
         setStep("confirmed");
         return;
@@ -395,6 +474,7 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
     } catch (cause) {
       if (cause instanceof BookingAvailabilityError) {
         setBookingId("");
+        setGuestToken("");
         setSnapshot(null);
         setStep("time");
         await loadSlots(selectedDate);
@@ -470,6 +550,8 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
           time={selectedTime}
           deposit={deposit}
           depositRequired={deposit > 0}
+          guestPhone={guest ? guestPhone.trim() : undefined}
+          professionalId={professionalId}
         />
         {messagingStatus === "ready" && customCard && completedCustomBookingId ? (
           <BookingConfirmation
@@ -486,7 +568,10 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
   const canGoForward = visibleMonth.getTime() < lastMonth.getTime();
   const availableSlots = slots.filter((slot) => slot.available).length;
   const ctaDisabled =
-    saving || (step === "date" ? !selectedDate : step === "time" ? !selectedTime : false);
+    saving ||
+    // Signed in or not is only known once the stored login has been read.
+    (step === "summary" && authLoading && !isCustomBooking) ||
+    (step === "date" ? !selectedDate : step === "time" ? !selectedTime : false);
 
   return (
     <div className="flex flex-col">
@@ -824,6 +909,18 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
             />
           </div>
 
+          {guest ? (
+            <GuestDetailsCard
+              name={guestName}
+              phone={guestPhone}
+              onName={setGuestName}
+              onPhone={setGuestPhone}
+              nameError={guestTouched && !guestNameValid ? "Enter your name" : ""}
+              phoneError={guestTouched && !guestPhoneValid ? "Enter a phone number we can WhatsApp, e.g. 024 123 4567" : ""}
+              locked={Boolean(bookingId)}
+            />
+          ) : null}
+
           <Textarea
             aria-label="Notes for your professional"
             placeholder="Anything your professional should know? (optional)"
@@ -880,6 +977,59 @@ export function BookingFlow({ professionalId }: { professionalId: string }) {
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Who's booking, when nobody is signed in. Updates go to this number on WhatsApp. */
+function GuestDetailsCard({
+  name,
+  phone,
+  onName,
+  onPhone,
+  nameError,
+  phoneError,
+  locked,
+}: {
+  name: string;
+  phone: string;
+  onName: (value: string) => void;
+  onPhone: (value: string) => void;
+  nameError: string;
+  phoneError: string;
+  /** The slot is already held under these details. */
+  locked: boolean;
+}) {
+  return (
+    <div className="mt-4 flex flex-col gap-3 rounded-card bg-surface p-5 shadow-card">
+      <div>
+        <h2 className="text-section text-ink">Your details</h2>
+        <p className="mt-1 flex items-start gap-2 text-caption text-muted">
+          <MessageCircle aria-hidden className="mt-0.5 size-4 shrink-0 text-success" />
+          No account needed. We’ll send your booking confirmation and any updates on WhatsApp.
+        </p>
+      </div>
+      <Input
+        label="Your name"
+        autoComplete="name"
+        maxLength={60}
+        value={name}
+        disabled={locked}
+        onChange={(event) => onName(event.target.value)}
+        error={nameError}
+      />
+      <Input
+        label="WhatsApp number"
+        type="tel"
+        inputMode="tel"
+        autoComplete="tel"
+        placeholder="024 123 4567"
+        maxLength={30}
+        value={phone}
+        disabled={locked}
+        onChange={(event) => onPhone(event.target.value)}
+        error={phoneError}
+      />
     </div>
   );
 }
@@ -959,6 +1109,8 @@ function ConfirmedScreen({
   time,
   deposit,
   depositRequired,
+  guestPhone,
+  professionalId,
 }: {
   bookingReference: string;
   status: "requested" | "confirmed";
@@ -968,6 +1120,9 @@ function ConfirmedScreen({
   time: string;
   deposit: number;
   depositRequired: boolean;
+  /** Set for a guest booking: where the WhatsApp updates go. */
+  guestPhone?: string;
+  professionalId: string;
 }) {
   const { money } = usePricing();
   const router = useRouter();
@@ -1041,11 +1196,32 @@ function ConfirmedScreen({
         </div>
       </div>
 
-      <p className="flex items-center justify-center gap-2">
-        <ArrowRight aria-hidden className="size-[17px] text-primary" />
-        <span className="text-caption text-muted">We’ll remind you before your appointment</span>
-      </p>
+      {guestPhone ? (
+        <p className="flex items-start justify-center gap-2 text-left">
+          <MessageCircle aria-hidden className="mt-0.5 size-[17px] shrink-0 text-success" />
+          <span className="text-caption text-muted">
+            We’ll message you on WhatsApp at {guestPhone} with your confirmation and any updates. Need to
+            change something? Just reply there.
+          </span>
+        </p>
+      ) : (
+        <p className="flex items-center justify-center gap-2">
+          <ArrowRight aria-hidden className="size-[17px] text-primary" />
+          <span className="text-caption text-muted">We’ll remind you before your appointment</span>
+        </p>
+      )}
 
+      {guestPhone ? (
+        <div className="mt-auto flex w-full flex-col items-center gap-1 pt-4">
+          <button
+            type="button"
+            onClick={() => router.replace(`/professional/${encodeURIComponent(professionalId)}`)}
+            className="flex h-[58px] w-full items-center justify-center rounded-panel bg-ink px-3 text-body font-bold text-surface transition active:scale-[.99]"
+          >
+            Back to {professionalName}
+          </button>
+        </div>
+      ) : (
       <div className="mt-auto flex w-full flex-col items-center gap-1 pt-4">
         <button
           type="button"
@@ -1066,6 +1242,7 @@ function ConfirmedScreen({
           Back to Discover
         </button>
       </div>
+      )}
     </div>
   );
 }

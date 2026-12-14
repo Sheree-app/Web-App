@@ -33,7 +33,7 @@ const PROTECTED_PREFIXES = [
   "/location",
   "/reviews",
   "/become-professional",
-  "/booking",
+  // Not "/booking": signed-out visitors book as guests (features/booking/guest.ts).
   "/review",
   "/reschedule",
   "/dispute",
