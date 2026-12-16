@@ -78,6 +78,11 @@ const nextConfig: NextConfig = {
     ];
   },
   images: {
+    // Serve images straight from their source (R2 / cdn.sheree.world) instead of
+    // through Vercel's /_next/image optimizer. The optimizer is metered: once the
+    // plan's quota ran out, every optimized image returned 402
+    // OPTIMIZED_IMAGE_REQUEST_PAYMENT_REQUIRED and failed to load.
+    unoptimized: true,
     remotePatterns: [
       { protocol: "https", hostname: "*.supabase.co" },
       { protocol: "https", hostname: "*.supabase.in" },
